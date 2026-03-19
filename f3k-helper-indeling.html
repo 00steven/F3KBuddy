@@ -1,0 +1,355 @@
+<!DOCTYPE html>
+<html lang="nl">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>F3K Helper Indeling</title>
+    <link rel="stylesheet" href="f3k-helper.css">
+    <style>
+        @media print {
+            .no-print { display: none !important; }
+        }
+    </style>
+</head>
+<body>
+    <div class="container">
+        <h1>F3K Helper Indeling Generator</h1>
+        
+        <div class="section no-print">
+            <h2>1. Upload CSV Bestand</h2>
+            <input type="file" id="fileInput" accept=".csv">
+            <div id="uploadStatus"></div>
+        </div>
+        
+        <div class="section no-print" id="pilotSection" style="display:none;">
+            <h2>2. Selecteer Ervaren Helpers</h2>
+            <div id="pilotList"></div>
+            <button id="generateBtn" onclick="generateSchedule()">Genereer Indeling</button>
+        </div>
+        
+        <div class="section" id="resultSection" style="display:none;">
+            <h2>3. Helper Indeling</h2>
+            <button class="no-print" onclick="window.print()">Print / PDF</button>
+            <div id="output"></div>
+        </div>
+
+        <!-- RAPPORT (niet printbaar) -->
+        <div class="section no-print" id="reportSection" style="display:none;">
+            <h2>4. Rapport Pairing</h2>
+            <div id="reportOutput"></div>
+        </div>
+    </div>
+
+<script>
+let csvData = [];
+let pilots = [];
+let eventTitle = '';
+let pairHistory = {};
+
+/* =========================
+   CSV PARSING
+   ========================= */
+
+document.getElementById('fileInput').addEventListener('change', function(e) {
+    const file = e.target.files[0];
+    if (!file) return;
+
+    const reader = new FileReader();
+    reader.onload = function(event) {
+        parseCSV(event.target.result);
+    };
+    reader.readAsText(file);
+});
+
+function parseCSV(content) {
+    const lines = content.split('\n').filter(line => line.trim());
+
+    let headerIndex = -1;
+    let delimiter = '\t';
+
+    for (let i = 0; i < Math.min(10, lines.length); i++) {
+        const line = lines[i];
+        if (line.includes('\t')) delimiter = '\t';
+        else if (line.includes(';')) delimiter = ';';
+        else if (line.includes(',')) delimiter = ',';
+
+        const parts = line.split(delimiter);
+        const lineUpper = line.toUpperCase();
+
+        if ((lineUpper.includes('NAME') || lineUpper.includes('ROUND')) && parts.length > 3) {
+            headerIndex = i;
+            break;
+        }
+    }
+
+    if (headerIndex === -1) {
+        alert('Geen geldige header gevonden');
+        return;
+    }
+
+    const headers = lines[headerIndex].split(delimiter).map(h => h.trim().replace(/"/g, ''));
+    const nameIndex = headers.findIndex(h => h.toLowerCase().includes('name'));
+
+    csvData = [];
+    const pilotSet = new Set();
+
+    for (let i = headerIndex + 1; i < lines.length; i++) {
+        const line = lines[i].trim();
+        if (!line) continue;
+
+        const values = line.split(delimiter).map(v => v.trim().replace(/"/g, ''));
+        if (values.length < 3) continue;
+
+        const row = {};
+        headers.forEach((header, index) => {
+            row[header] = values[index] || '';
+        });
+
+        csvData.push(row);
+
+        const name = values[nameIndex] || '';
+        if (name) pilotSet.add(name);
+    }
+
+    eventTitle = lines[0].trim() || 'F3K WEDSTRIJD';
+    pilots = Array.from(pilotSet).sort();
+
+    document.getElementById('uploadStatus').innerHTML = `${pilots.length} piloten gevonden`;
+    displayPilots();
+}
+
+/* =========================
+   PILOT SELECTIE
+   ========================= */
+
+function displayPilots() {
+    const list = document.getElementById('pilotList');
+    list.innerHTML = '';
+
+    pilots.forEach(pilot => {
+        const label = document.createElement('label');
+        const checkbox = document.createElement('input');
+
+        checkbox.type = 'checkbox';
+        checkbox.value = pilot;
+
+        label.appendChild(checkbox);
+        label.appendChild(document.createTextNode(' ' + pilot));
+        list.appendChild(label);
+        list.appendChild(document.createElement('br'));
+    });
+
+    document.getElementById('pilotSection').style.display = 'block';
+}
+
+/* =========================
+   GENERATE SCHEDULE
+   ========================= */
+
+function generateSchedule() {
+    pairHistory = {}; // reset per run
+
+    const checkboxes = document.querySelectorAll('#pilotList input[type="checkbox"]:checked');
+    const experiencedHelpers = Array.from(checkboxes).map(cb => cb.value);
+
+    const includeDummyOptimization = experiencedHelpers.length > 8;
+
+    const rounds = {};
+
+    csvData.forEach(row => {
+        const roundNum = row.Round;
+        if (!roundNum) return;
+
+        if (!rounds[roundNum]) {
+            rounds[roundNum] = {
+                task: row.F3KTask || '',
+                group1: [],
+                group2: []
+            };
+        }
+
+        const pilotName = row.Name || '';
+        if (!pilotName) return;
+
+        if (row.Group === '1') rounds[roundNum].group1.push(pilotName);
+        if (row.Group === '2') rounds[roundNum].group2.push(pilotName);
+    });
+
+    optimizeRounds(rounds, experiencedHelpers, includeDummyOptimization);
+    displayResults(rounds);
+    generateReport();
+}
+
+/* =========================
+   PAIR TRACKING
+   ========================= */
+
+function addPair(a, b) {
+    const key = [a, b].sort().join('|');
+    pairHistory[key] = (pairHistory[key] || 0) + 1;
+}
+
+function getPairScore(a, b) {
+    const key = [a, b].sort().join('|');
+    return pairHistory[key] || 0;
+}
+
+/* =========================
+   SHUFFLE
+   ========================= */
+
+function shuffleArray(array) {
+    for (let i = array.length - 1; i > 0; i--) {
+        const j = Math.floor(Math.random() * (i + 1));
+        [array[i], array[j]] = [array[j], array[i]];
+    }
+    return array;
+}
+
+/* =========================
+   OPTIMAL INTERLEAVE
+   ========================= */
+
+function optimizeInterleave(helpers, inexperienced, includeDummyOptimization) {
+    let result = [];
+    let h = [...helpers];
+    let i = [...inexperienced];
+
+    while (h.length > 0 || i.length > 0) {
+
+        let bestPair = null;
+        let bestScore = Infinity;
+
+        for (let hi = 0; hi < h.length; hi++) {
+            for (let ii = 0; ii < i.length; ii++) {
+
+                let score = getPairScore(h[hi], i[ii]);
+
+                if (includeDummyOptimization) {
+                    if (h[hi].toLowerCase().includes('dummy') || i[ii].toLowerCase().includes('dummy')) {
+                        score += 0.5;
+                    }
+                }
+
+                if (score < bestScore) {
+                    bestScore = score;
+                    bestPair = { hIndex: hi, iIndex: ii };
+                }
+            }
+        }
+
+        if (!bestPair) break;
+
+        const helper = h.splice(bestPair.hIndex, 1)[0];
+        const inexperiencedPilot = i.splice(bestPair.iIndex, 1)[0];
+
+        result.push(helper);
+        result.push(inexperiencedPilot);
+
+        addPair(helper, inexperiencedPilot);
+    }
+
+    result = result.concat(h).concat(i);
+    return result;
+}
+
+/* =========================
+   OPTIMISATIE PER RONDE
+   ========================= */
+
+function optimizeRounds(rounds, experiencedHelpers, includeDummyOptimization) {
+    const roundNumbers = Object.keys(rounds).sort((a, b) => parseInt(a) - parseInt(b));
+
+    roundNumbers.forEach(roundNum => {
+        const round = rounds[roundNum];
+
+        const g1Helpers = round.group1.filter(p => experiencedHelpers.includes(p));
+        const g1Inexp = round.group1.filter(p => !experiencedHelpers.includes(p));
+
+        const g2Helpers = round.group2.filter(p => experiencedHelpers.includes(p));
+        const g2Inexp = round.group2.filter(p => !experiencedHelpers.includes(p));
+
+        shuffleArray(g1Helpers);
+        shuffleArray(g1Inexp);
+        shuffleArray(g2Helpers);
+        shuffleArray(g2Inexp);
+
+        round.group1 = optimizeInterleave(g1Helpers, g1Inexp, includeDummyOptimization);
+        round.group2 = optimizeInterleave(g2Inexp, g2Helpers, includeDummyOptimization);
+    });
+}
+
+/* =========================
+   DISPLAY RESULTS
+   ========================= */
+
+function displayResults(rounds) {
+    const roundNumbers = Object.keys(rounds).sort((a, b) => parseInt(a) - parseInt(b));
+
+    let html = `<h1>${eventTitle}</h1><div class="two-columns">`;
+
+    let left = '';
+    let right = '';
+
+    roundNumbers.forEach(roundNum => {
+        const round = rounds[roundNum];
+
+        let roundHtml = `<div class="round">`;
+        roundHtml += `<h3>RONDE ${roundNum} - ${round.task}</h3>`;
+        roundHtml += `<table><tr><th>GROEP 1</th><th>GROEP 2</th></tr>`;
+
+        const maxLen = Math.max(round.group1.length, round.group2.length);
+
+        for (let i = 0; i < maxLen; i++) {
+            roundHtml += `<tr><td>${round.group1[i] || ''}</td><td>${round.group2[i] || ''}</td></tr>`;
+        }
+
+        roundHtml += `</table></div>`;
+
+        if (parseInt(roundNum) <= 5) left += roundHtml;
+        else right += roundHtml;
+    });
+
+    html += `<div class="column">${left}</div>`;
+    html += `<div class="column">${right}</div>`;
+    html += `</div>`;
+
+    document.getElementById('output').innerHTML = html;
+    document.getElementById('resultSection').style.display = 'block';
+}
+
+/* =========================
+   REPORT GENERATION
+   ========================= */
+
+function generateReport() {
+    const report = [];
+
+    Object.keys(pairHistory).forEach(key => {
+        const count = pairHistory[key];
+        if (count > 1) {
+            report.push({ pair: key.replace('|', ' - '), count });
+        }
+    });
+
+    report.sort((a, b) => b.count - a.count);
+
+    let html = '';
+
+    if (report.length === 0) {
+        html = '<p>Perfecte verdeling: geen herhaalde koppels.</p>';
+    } else {
+        html = '<ul>';
+        report.forEach(r => {
+            html += `<li>${r.pair} → ${r.count}x</li>`;
+        });
+        html += '</ul>';
+    }
+
+    document.getElementById('reportOutput').innerHTML = html;
+    document.getElementById('reportSection').style.display = 'block';
+}
+
+</script>
+</body>
+</html>
